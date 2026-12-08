@@ -15,31 +15,97 @@ Proyecto práctico basado en el **Nivel 3 · Sesión 4 (UNEWEB)**: consumo y con
 
 ## Requisitos previos (locales)
 
-- Python 3.10+
-- PostgreSQL local (con la base de datos bancaria NovaBank cargada)
-- MySQL local
-- MongoDB Community Server local (`mongod`)
+- Python 3.10 o superior
+- **PostgreSQL** local (con la base de datos bancaria NovaBank previamente cargada)
+- **MySQL** local
+- **MongoDB Community Server** local (`mongod`)
+
+---
 
 ## Instalación y configuración
 
-1. Crea y activa el entorno virtual:
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
+### En Windows (PowerShell / CMD)
+
+1. Verifica que tus servicios locales de **PostgreSQL**, **MySQL** y **MongoDB** estén iniciados (puedes revisarlos en `services.msc` o desde PowerShell como Administrador):
+   ```powershell
+   Get-Service *postgres*, *mysql*, *mongo*
+   ```
+
+2. Crea y activa el entorno virtual:
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+   *(Si usas CMD en lugar de PowerShell, activa con: `.venv\Scripts\activate.bat`)*
+
+3. Instala las dependencias:
+   ```powershell
    pip install -r requirements.txt
    ```
 
-2. Crea tu archivo `.env` a partir de la plantilla y ajusta tus credenciales locales:
+4. Crea tu archivo `.env` a partir de la plantilla y edita tus credenciales locales:
+   ```powershell
+   copy .env.example .env
+   ```
+
+---
+
+### En Linux (Ubuntu / Debian)
+
+1. Verifica que tus servicios locales estén activos:
+   ```bash
+   sudo systemctl status postgresql mysql mongod
+   ```
+   *(Si alguno está detenido, inícialo con `sudo systemctl start postgresql mysql mongod`)*
+
+2. Crea y activa el entorno virtual:
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   ```
+   *(Si falta el módulo `venv` en Ubuntu/Debian, instálalo con: `sudo apt install python3-venv`)*
+
+3. Instala las dependencias:
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. Crea tu archivo `.env` a partir de la plantilla y edita tus credenciales locales:
    ```bash
    cp .env.example .env
    ```
 
-3. Carga los datos en MySQL y MongoDB desde tu PostgreSQL local:
-   ```bash
-   python cargar_mysql_y_mongodb.py
-   ```
+---
+
+## Configuración del archivo `.env`
+
+Ajusta los valores en `.env` según tu usuario y contraseña locales:
+
+```env
+POSTGRES_URL=postgresql+psycopg2://postgres:tu_password@localhost:5432/postgres
+MYSQL_URL=mysql+pymysql://root:tu_password@localhost:3306/novabank
+MONGO_URI=mongodb://localhost:27017/
+MONGO_DB=novabank
+```
+
+## Carga de datos en MySQL y MongoDB
+
+Con el entorno virtual activado y la base NovaBank ya creada en PostgreSQL local, ejecuta:
+
+```bash
+python cargar_mysql_y_mongodb.py
+```
+
+También puedes cargar un solo gestor si lo necesitas:
+
+```bash
+python cargar_mysql_y_mongodb.py --solo mysql
+python cargar_mysql_y_mongodb.py --solo mongodb
+```
 
 ## Ejecución de los scripts de consulta
+
+Con el entorno virtual activado (funciona igual en Windows y Linux):
 
 ```bash
 python 01_consultas_postgres.py
