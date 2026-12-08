@@ -17,7 +17,7 @@ Proyecto práctico basado en el **Nivel 3 · Sesión 4 (UNEWEB)**: consumo y con
 ## Requisitos previos (locales)
 
 - Python 3.10 o superior
-- **PostgreSQL** local (con la base de datos bancaria NovaBank previamente cargada)
+- **PostgreSQL** local (instalado y en ejecución; el script `cargar_bases_de_datos.py` crea y carga las tablas automáticamente)
 - **MySQL** local
 - **MongoDB Community Server** local (`mongod`)
 
