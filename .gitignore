@@ -1,0 +1,17 @@
+# Entorno virtual de Python
+.venv/
+venv/
+env/
+
+# Variables de entorno locales (NUNCA subir credenciales)
+.env
+
+# Caché de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Archivos del sistema macOS / editores
+.DS_Store
+.vscode/
+.idea/
