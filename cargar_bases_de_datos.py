@@ -1,17 +1,19 @@
 """
-cargar_mysql_y_mongodb.py
--------------------------
+cargar_bases_de_datos.py
+------------------------
 UNEWEB · Nivel 3 · Sesión 4 · Plataforma Bancaria Digital (NovaBank USD)
 
-Migra la base de datos bancaria NovaBank (ya creada en PostgreSQL local)
-hacia:
-  1. MySQL local   (esquema relacional completo + vistas + datos exactos)
-  2. MongoDB local (colecciones documentales + perfil KYC embebido + índices)
+Script unificado que carga la base de datos bancaria NovaBank (USD) en los
+3 gestores locales (sin Docker):
+  1. PostgreSQL (ejecuta novabank_postgres.sql de forma idempotente)
+  2. MySQL      (crea esquema + vistas y replica los datos exactos desde PostgreSQL)
+  3. MongoDB    (crea colecciones + perfil KYC embebido + índices desde PostgreSQL)
 
 Uso:
-  .venv/bin/python cargar_mysql_y_mongodb.py                  # Carga MySQL y MongoDB
-  .venv/bin/python cargar_mysql_y_mongodb.py --solo mysql     # Solo MySQL
-  .venv/bin/python cargar_mysql_y_mongodb.py --solo mongodb   # Solo MongoDB
+  python cargar_bases_de_datos.py                   # Carga los 3 gestores
+  python cargar_bases_de_datos.py --solo postgres   # Solo PostgreSQL
+  python cargar_bases_de_datos.py --solo mysql      # Solo MySQL
+  python cargar_bases_de_datos.py --solo mongodb    # Solo MongoDB
 """
 
 import argparse
@@ -34,8 +36,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("loader_novabank")
 
+BASE_DIR = Path(__file__).resolve().parent
+POSTGRES_SQL_PATH = BASE_DIR / "novabank_postgres.sql"
+
 # Orden respetando dependencias de claves foráneas
-TABLAS_EN_ORDEN = [
+TABLES_IN_ORDER = [
     "users",
     "kyc_profiles",
     "user_sessions",
@@ -49,20 +54,53 @@ TABLAS_EN_ORDEN = [
 
 
 # ============================================================================
-# LECTURA DESDE POSTGRESQL LOCAL (FUENTE DE VERDAD)
+# 1. CARGA EN POSTGRESQL LOCAL (desde novabank_postgres.sql)
 # ============================================================================
-def leer_desde_postgres() -> dict[str, list[dict]]:
+def load_postgres() -> None:
+    pg_url = os.getenv("POSTGRES_URL")
+    if not pg_url:
+        raise ValueError("Falta POSTGRES_URL en el archivo .env")
+    if not POSTGRES_SQL_PATH.exists():
+        raise FileNotFoundError(f"No se encontró el script SQL: {POSTGRES_SQL_PATH}")
+
+    logger.info("Cargando esquema y datos semilla en PostgreSQL local...")
+    sql_script = POSTGRES_SQL_PATH.read_text(encoding="utf-8")
+    engine = create_engine(pg_url, pool_pre_ping=True)
+
+    raw_conn = engine.raw_connection()
+    try:
+        raw_conn.autocommit = True
+        with raw_conn.cursor() as cursor:
+            cursor.execute(sql_script)
+    finally:
+        raw_conn.close()
+
+    with engine.connect() as conn:
+        unbalanced = conn.execute(
+            text("SELECT COUNT(*) FROM v_ledger_audit_check WHERE NOT is_balanced")
+        ).scalar()
+        if unbalanced:
+            raise RuntimeError(f"Auditoría PostgreSQL falló: {unbalanced} cuentas descuadradas")
+
+    engine.dispose()
+    logger.info("PostgreSQL cargado con éxito -> 9 tablas, 3 vistas y auditoría 100%% cuadrada.")
+
+
+# ============================================================================
+# LECTURA DESDE POSTGRESQL LOCAL (FUENTE DE VERDAD PARA MYSQL Y MONGODB)
+# ============================================================================
+def read_from_postgres() -> dict[str, list[dict]]:
     pg_url = os.getenv("POSTGRES_URL")
     if not pg_url:
         raise ValueError("Falta POSTGRES_URL en el archivo .env")
 
     logger.info("Leyendo datos de NovaBank desde PostgreSQL local...")
     engine = create_engine(pg_url, pool_pre_ping=True)
-    datos: dict[str, list[dict]] = {}
+    data: dict[str, list[dict]] = {}
 
     with engine.connect() as conn:
-        for tabla in TABLAS_EN_ORDEN:
-            if tabla == "user_sessions":
+        for table_name in TABLES_IN_ORDER:
+            if table_name == "user_sessions":
                 sql = text("""
                     SELECT id::text, user_id::text, host(ip_address) AS ip_address,
                            user_agent, device_type::text, location_city,
@@ -70,38 +108,38 @@ def leer_desde_postgres() -> dict[str, list[dict]]:
                     FROM user_sessions
                 """)
             else:
-                sql = text(f"SELECT * FROM {tabla}")
+                sql = text(f"SELECT * FROM {table_name}")
 
             rows = conn.execute(sql).mappings().all()
-            datos[tabla] = [dict(r) for r in rows]
-            logger.info("  %-16s -> %4d registros leídos", tabla, len(datos[tabla]))
+            data[table_name] = [dict(r) for r in rows]
+            logger.info("  %-16s -> %4d registros leídos", table_name, len(data[table_name]))
 
     engine.dispose()
-    return datos
+    return data
 
 
 # ============================================================================
-# 1. CARGA EN MYSQL LOCAL
+# 2. CARGA EN MYSQL LOCAL
 # ============================================================================
-def _asegurar_bd_mysql(mysql_url: str) -> None:
+def _ensure_mysql_database(mysql_url: str) -> None:
     parsed = urlparse(mysql_url)
     db_name = parsed.path.lstrip("/")
     if not db_name:
         raise ValueError("MYSQL_URL debe incluir el nombre de la base de datos (ej. /novabank)")
 
     server_url = urlunparse(parsed._replace(path="/"))
-    engine_srv = create_engine(server_url, pool_pre_ping=True)
-    with engine_srv.begin() as conn:
+    server_engine = create_engine(server_url, pool_pre_ping=True)
+    with server_engine.begin() as conn:
         conn.execute(
             text(
                 f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
                 "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
             )
         )
-    engine_srv.dispose()
+    server_engine.dispose()
 
 
-def _normalizar_valor_mysql(val):
+def _normalize_mysql_value(val):
     if val is None:
         return None
     if isinstance(val, datetime):
@@ -113,13 +151,13 @@ def _normalizar_valor_mysql(val):
     return str(val)
 
 
-def cargar_mysql(datos: dict[str, list[dict]]) -> None:
+def load_mysql(data: dict[str, list[dict]]) -> None:
     mysql_url = os.getenv("MYSQL_URL")
     if not mysql_url:
         raise ValueError("Falta MYSQL_URL en el archivo .env")
 
     logger.info("Preparando base de datos en MySQL local...")
-    _asegurar_bd_mysql(mysql_url)
+    _ensure_mysql_database(mysql_url)
     engine = create_engine(mysql_url, pool_pre_ping=True)
 
     ddl_statements = [
@@ -425,42 +463,42 @@ def cargar_mysql(datos: dict[str, list[dict]]) -> None:
         for stmt in ddl_statements:
             conn.execute(text(stmt))
 
-        for tabla in TABLAS_EN_ORDEN:
-            filas = datos[tabla]
-            if not filas:
+        for table_name in TABLES_IN_ORDER:
+            rows = data[table_name]
+            if not rows:
                 continue
-            cols = list(filas[0].keys())
+            cols = list(rows[0].keys())
             col_list = ", ".join(f"`{c}`" for c in cols)
             placeholders = ", ".join(f":{c}" for c in cols)
-            insert_sql = text(f"INSERT INTO `{tabla}` ({col_list}) VALUES ({placeholders})")
+            insert_sql = text(f"INSERT INTO `{table_name}` ({col_list}) VALUES ({placeholders})")
 
-            lote_normalizado = [
-                {k: _normalizar_valor_mysql(v) for k, v in fila.items()}
-                for fila in filas
+            normalized_batch = [
+                {k: _normalize_mysql_value(v) for k, v in row.items()}
+                for row in rows
             ]
-            for inicio in range(0, len(lote_normalizado), 500):
-                conn.execute(insert_sql, lote_normalizado[inicio : inicio + 500])
+            for start in range(0, len(normalized_batch), 500):
+                conn.execute(insert_sql, normalized_batch[start : start + 500])
 
         for view_sql in views_ddl:
             conn.execute(text(view_sql))
 
-        descuadradas = conn.execute(
+        unbalanced = conn.execute(
             text("SELECT COUNT(*) FROM v_ledger_audit_check WHERE is_balanced = 0")
         ).scalar()
-        if descuadradas:
-            raise RuntimeError(f"Auditoría MySQL falló: {descuadradas} cuentas descuadradas")
+        if unbalanced:
+            raise RuntimeError(f"Auditoría MySQL falló: {unbalanced} cuentas descuadradas")
 
     engine.dispose()
     logger.info(
         "MySQL cargado con éxito -> %d tablas y 3 vistas (auditoría contable 100%% cuadrada).",
-        len(TABLAS_EN_ORDEN),
+        len(TABLES_IN_ORDER),
     )
 
 
 # ============================================================================
-# 2. CARGA EN MONGODB LOCAL (Modelo documental)
+# 3. CARGA EN MONGODB LOCAL (Modelo documental)
 # ============================================================================
-def _normalizar_valor_mongo(val):
+def _normalize_mongo_value(val):
     if val is None:
         return None
     if isinstance(val, Decimal):
@@ -474,7 +512,7 @@ def _normalizar_valor_mongo(val):
     return str(val)
 
 
-def cargar_mongodb(datos: dict[str, list[dict]]) -> None:
+def load_mongodb(data: dict[str, list[dict]]) -> None:
     mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
     mongo_db_name = os.getenv("MONGO_DB", "novabank")
 
@@ -483,27 +521,27 @@ def cargar_mongodb(datos: dict[str, list[dict]]) -> None:
     client.admin.command("ping")
     db = client[mongo_db_name]
 
-    kyc_por_usuario = {
+    kyc_by_user = {
         str(k["user_id"]): {
-            key: _normalizar_valor_mongo(val)
+            key: _normalize_mongo_value(val)
             for key, val in k.items()
             if key not in ("id", "user_id")
         }
-        for k in datos["kyc_profiles"]
+        for k in data["kyc_profiles"]
     }
 
-    for tabla in TABLAS_EN_ORDEN:
-        db[tabla].drop()
+    for table_name in TABLES_IN_ORDER:
+        db[table_name].drop()
         docs = []
-        for fila in datos[tabla]:
-            doc = {k: _normalizar_valor_mongo(v) for k, v in fila.items()}
+        for row in data[table_name]:
+            doc = {k: _normalize_mongo_value(v) for k, v in row.items()}
             doc["_id"] = doc["id"]
-            if tabla == "users" and doc["id"] in kyc_por_usuario:
-                doc["kyc_profile"] = kyc_por_usuario[doc["id"]]
+            if table_name == "users" and doc["id"] in kyc_by_user:
+                doc["kyc_profile"] = kyc_by_user[doc["id"]]
             docs.append(doc)
 
         if docs:
-            db[tabla].insert_many(docs)
+            db[table_name].insert_many(docs)
 
     db["users"].create_index("email", unique=True)
     db["users"].create_index("status")
@@ -519,43 +557,50 @@ def cargar_mongodb(datos: dict[str, list[dict]]) -> None:
     logger.info(
         "MongoDB cargado con éxito -> base '%s' con %d colecciones (incluye kyc_profile embebido en users).",
         mongo_db_name,
-        len(TABLAS_EN_ORDEN),
+        len(TABLES_IN_ORDER),
     )
 
 
 def main() -> None:
-    env_path = Path(__file__).resolve().parent / ".env"
-    load_dotenv(dotenv_path=env_path)
+    load_dotenv(dotenv_path=BASE_DIR / ".env")
 
     parser = argparse.ArgumentParser(
-        description="Carga la base de datos bancaria NovaBank (USD) en MySQL y MongoDB locales."
+        description="Carga la base de datos bancaria NovaBank (USD) en PostgreSQL, MySQL y MongoDB locales."
     )
     parser.add_argument(
         "--solo",
-        choices=["todos", "mysql", "mongodb"],
+        choices=["todos", "postgres", "mysql", "mongodb"],
         default="todos",
         help="Gestor destino a cargar (por defecto: todos).",
     )
     args = parser.parse_args()
 
-    datos = leer_desde_postgres()
+    errors: list[str] = []
 
-    motores = {
-        "mysql": cargar_mysql,
-        "mongodb": cargar_mongodb,
-    }
-    a_ejecutar = list(motores.keys()) if args.solo == "todos" else [args.solo]
-
-    errores = []
-    for nombre in a_ejecutar:
+    if args.solo in ("todos", "postgres"):
         try:
-            motores[nombre](datos)
+            load_postgres()
         except Exception as exc:
-            logger.error("Error cargando %s: %s", nombre.upper(), exc)
-            errores.append(nombre)
+            logger.error("Error cargando POSTGRES: %s", exc)
+            errors.append("postgres")
+            if args.solo == "todos":
+                logger.error("No se puede continuar hacia MySQL/MongoDB sin PostgreSQL cargado.")
+                sys.exit(1)
 
-    if errores:
-        logger.warning("Finalizado con errores en: %s", ", ".join(errores))
+    if args.solo in ("todos", "mysql", "mongodb"):
+        data = read_from_postgres()
+        targets = ["mysql", "mongodb"] if args.solo == "todos" else [args.solo]
+        loaders = {"mysql": load_mysql, "mongodb": load_mongodb}
+
+        for name in targets:
+            try:
+                loaders[name](data)
+            except Exception as exc:
+                logger.error("Error cargando %s: %s", name.upper(), exc)
+                errors.append(name)
+
+    if errors:
+        logger.warning("Finalizado con errores en: %s", ", ".join(errors))
         sys.exit(1)
 
     logger.info("Carga de NovaBank completada al 100%%.")
