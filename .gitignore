@@ -3,8 +3,9 @@
 venv/
 env/
 
-# Variables de entorno locales (NUNCA subir credenciales)
+# Variables de entorno locales y credenciales (NUNCA subir)
 .env
+*.json
 
 # Caché de Python
 __pycache__/
